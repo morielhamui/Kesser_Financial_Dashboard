@@ -235,6 +235,74 @@ the source's reported Net Income to the dollar.
   in Power BI too (confirmed by the user) — consistent zero on both
   sides, not a discrepancy, despite being a known gap in section 10a.
 
+- **Power BI reconciliation trail, continued (2026-11-20 through
+  2026-12-07) — Lincoln's "2 buildings" issue and a final mapping gap:**
+  Lincoln's manager-level gap (confirmed not closed by the prior fixes
+  above — re-checked per the standing action item) turned out to be a
+  genuine Power Query bug on Power BI's side, not a data issue: the
+  merge step building their Lincoln staging table
+  (`Table.NestedJoin(..., {"Facility Name"}, Dim_Facility,
+  {"NaturalFacilityName"}, ...)`) joins on `Dim_Facility
+  [NaturalFacilityName]`, and that column had never been updated for
+  Mattoon and Pana when those two facilities' brand changed from their
+  legacy names ("Palm Garden of Mattoon", "Rose Garden of Pana") to
+  "Mattoon/Pana Healthcare & Senior Living" — so the join silently
+  dropped both facilities' rows out of every Power BI visual (blank
+  FacilityKey, present in Fact_Financials but orphaned). Confirmed via
+  direct comparison: our own database's NOI ties to the user's
+  independent "Cascade" tracking spreadsheet's Net Income almost exactly
+  for both July and August 2026 (within $11-122 on ~$175-213K), which
+  Power BI's NOI did not -- proving the gap was Power-BI-side, not ours.
+  User fixed NaturalFacilityName in the Excel facility list feeding
+  Dim_Facility; after refresh, Lincoln's Financial Statement view tied
+  to our own database exactly (August NOI to the penny). This also
+  rebuilt the "Financial Statement" Power BI measure (a facility-level
+  P&L replica, separate from the Covenant/EBIDAR measures) to use
+  Resident Income + Ancillary + QIP as Operating Revenue -- i.e. the
+  original, pre-lender-rule definition, matching how the client's own
+  raw P&L is laid out -- while the Covenant/[Total Operating Revenue]
+  measure keeps the broader "everything except Interest Income" lender
+  rule. These are two intentionally different "Operating Revenue"
+  definitions for two different purposes; don't let a future
+  reconciliation collapse them into one.
+
+  With Lincoln fixed, the remaining portfolio gap ($93,148 of
+  $14,286,504, i.e. 0.65%) traced almost entirely (97%) to Extended
+  Care's "Other Income" raw account (operator Extendicare, mapping_id
+  536) -- a label distinct from "Other Unclassified Income" that the
+  original mass "everything except Interest Income" reclassification
+  (section 4 above) missed, since it was matched by exact raw-account-
+  label text and this one has a different label. Found via the same
+  facility-by-facility, then month-by-month drill used throughout this
+  whole reconciliation: Extended Care -> Meadowbrook -> August 2026,
+  where this account happened to carry a one-time $64,524 (most other
+  months/facilities carry only small odd amounts -- $25-$5,427 --
+  scattered across Arcola, Farmer City, Meadowbrook, and two
+  non-Petersen-SNF Haven facilities, so this was never big enough to
+  surface before). Reclassified the same way as the other items
+  (Sub-Group "Other Income / Expense" -> "Other Operating Revenue");
+  Meadowbrook's August Covenant Income then tied to Power BI exactly
+  (84,991.50 both sides), and the portfolio gap dropped to $30,742
+  (0.22%) -- consistent with the sum of the already-identified small,
+  immaterial per-manager residuals (each under $8K) from the trail
+  above. Considered reconciled at this point.
+
+  **Loader bug found and worked around, not yet fixed in code:**
+  db/seed/load_master_mapping.py's upsert silently INSERTS a duplicate
+  dim_account_mapping row instead of updating the existing one whenever
+  raw_account_code is NULL for that row -- because SQL's
+  UNIQUE(operator_id, raw_account_code, raw_account_label) constraint
+  never considers two NULLs equal, so the ON CONFLICT never fires. This
+  is exactly what happened reclassifying "Other Income" above (editing
+  Excel and reloading created a second, orphaned mapping_id instead of
+  updating the one fact_tenant_financials rows actually reference).
+  Worked around this time via a direct UPDATE/DELETE on the existing
+  mapping_id rather than relying on the loader. Any other NULL-code
+  mapping row edited in the master Excel and reloaded will hit the same
+  silent-no-op-via-duplicate-insert bug until the loader's conflict
+  target (or the upsert SQL) is fixed to treat NULL raw_account_code as
+  matching on (operator_id, raw_account_label) alone.
+
 - **Kesser's own revenue** (`fact_kesser_revenue`, the rent side) is
   **effective-dated, not monthly**. Rent changes only at step-ups. Do not
   require a row for every month — carry the last known effective value
