@@ -56,6 +56,55 @@ def _operator_id(conn: sqlite3.Connection, operator_name: str) -> int | None:
     return row[0] if row else None
 
 
+def _upsert_null_code_mapping(
+    conn: sqlite3.Connection,
+    operator_id: int,
+    raw_account_label: str,
+    statement_type: str,
+    category,
+    detail,
+    payor,
+    sign_multiplier: int,
+    notes: str,
+) -> None:
+    """INSERT ... ON CONFLICT(operator_id, raw_account_code, raw_account_label)
+    never fires here: every row this loader writes has raw_account_code =
+    NULL, and SQL's UNIQUE constraint never considers two NULLs equal, so
+    the native upsert silently inserts a duplicate row instead of updating
+    the existing one -- leaving fact_tenant_financials pointed at a stale
+    mapping_id forever. Look up by (operator_id, raw_account_label) with
+    raw_account_code IS NULL explicitly instead, and UPDATE in place when
+    found.
+    """
+    existing = conn.execute(
+        """
+        SELECT mapping_id FROM dim_account_mapping
+        WHERE operator_id = ? AND raw_account_code IS NULL AND raw_account_label = ?
+        """,
+        (operator_id, raw_account_label),
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            """
+            INSERT INTO dim_account_mapping
+                (operator_id, raw_account_code, raw_account_label, statement_type,
+                 category, sub_group, detail, payor, sign_multiplier, notes)
+            VALUES (?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?)
+            """,
+            (operator_id, raw_account_label, statement_type, category, detail, payor, sign_multiplier, notes),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE dim_account_mapping SET
+                statement_type = ?, category = ?, detail = ?, payor = ?,
+                sign_multiplier = ?, notes = ?
+            WHERE mapping_id = ?
+            """,
+            (statement_type, category, detail, payor, sign_multiplier, notes, existing[0]),
+        )
+
+
 def load(conn: sqlite3.Connection, path: pathlib.Path) -> dict:
     wb = openpyxl.load_workbook(path, data_only=True)
     ws = wb["All Mappings"]
@@ -104,29 +153,16 @@ def load(conn: sqlite3.Connection, path: pathlib.Path) -> dict:
             n_skipped_unknown_operator += 1
             continue
 
-        conn.execute(
-            """
-            INSERT INTO dim_account_mapping
-                (operator_id, raw_account_code, raw_account_label, statement_type,
-                 category, sub_group, detail, payor, sign_multiplier, notes)
-            VALUES (?, NULL, ?, ?, ?, NULL, ?, ?, ?, 'source=master_mapping')
-            ON CONFLICT(operator_id, raw_account_code, raw_account_label) DO UPDATE SET
-                statement_type = excluded.statement_type,
-                category = excluded.category,
-                detail = excluded.detail,
-                payor = excluded.payor,
-                sign_multiplier = excluded.sign_multiplier,
-                notes = excluded.notes
-            """,
-            (
-                operator_id,
-                raw_account,
-                statement_type,
-                sub_group,
-                detail,
-                payor,
-                int(sign) if sign is not None else 1,
-            ),
+        _upsert_null_code_mapping(
+            conn,
+            operator_id,
+            raw_account,
+            statement_type,
+            sub_group,
+            detail,
+            payor,
+            int(sign) if sign is not None else 1,
+            "source=master_mapping",
         )
         n_loaded += 1
 
@@ -150,20 +186,16 @@ def load(conn: sqlite3.Connection, path: pathlib.Path) -> dict:
         statement_type = GROUPING_TO_STATEMENT_TYPE.get(str(grouping).strip().lower())
         if statement_type is None:
             continue
-        conn.execute(
-            """
-            INSERT INTO dim_account_mapping
-                (operator_id, raw_account_code, raw_account_label, statement_type,
-                 category, sub_group, detail, payor, sign_multiplier, notes)
-            VALUES (?, NULL, ?, ?, ?, NULL, ?, NULL, ?, 'source=master_mapping_sign_adjustment')
-            ON CONFLICT(operator_id, raw_account_code, raw_account_label) DO UPDATE SET
-                statement_type = excluded.statement_type,
-                category = excluded.category,
-                detail = excluded.detail,
-                sign_multiplier = excluded.sign_multiplier,
-                notes = excluded.notes
-            """,
-            (operator_id, str(raw_account).strip(), statement_type, sub_group, detail, int(sign)),
+        _upsert_null_code_mapping(
+            conn,
+            operator_id,
+            str(raw_account).strip(),
+            statement_type,
+            sub_group,
+            detail,
+            None,
+            int(sign),
+            "source=master_mapping_sign_adjustment",
         )
         n_sign_adjustments += 1
 
